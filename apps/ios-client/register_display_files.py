@@ -23,7 +23,6 @@ def main() -> None:
         "client_m": "A1B2C3D40000000000000001",
         "client_h": "A1B2C3D40000000000000002",
         "picker_m": "A1B2C3D40000000000000003",
-        "picker_h": "A1B2C3D40000000000000004",
     }
     build = {
         "client_m": "A1B2C3D40000000000000011",
@@ -47,8 +46,7 @@ def main() -> None:
         "/* Begin PBXFileReference section */\n",
         f"\t\t{ids['client_m']} /* PLDisplayClient.m */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = PLDisplayClient.m; sourceTree = \"<group>\"; }};\n"
         f"\t\t{ids['client_h']} /* PLDisplayClient.h */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PLDisplayClient.h; sourceTree = \"<group>\"; }};\n"
-        f"\t\t{ids['picker_m']} /* PLDisplayPicker.m */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = PLDisplayPicker.m; sourceTree = \"<group>\"; }};\n"
-        f"\t\t{ids['picker_h']} /* PLDisplayPicker.h */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PLDisplayPicker.h; sourceTree = \"<group>\"; }};\n",
+        f"\t\t{ids['picker_m']} /* PLDisplayPicker.m */ = {{isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = PLDisplayPicker.m; sourceTree = \"<group>\"; }};\n",
     )
     text = insert_once(
         text,
@@ -61,7 +59,6 @@ def main() -> None:
         "\t\t\tchildren = (\n"
         f"\t\t\t\t{ids['client_h']} /* PLDisplayClient.h */,\n"
         f"\t\t\t\t{ids['client_m']} /* PLDisplayClient.m */,\n"
-        f"\t\t\t\t{ids['picker_h']} /* PLDisplayPicker.h */,\n"
         f"\t\t\t\t{ids['picker_m']} /* PLDisplayPicker.m */,\n"
         "\t\t\t);\n"
         "\t\t\tpath = PiuLinkDisplay;\n"
