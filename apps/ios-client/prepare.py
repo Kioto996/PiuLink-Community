@@ -38,6 +38,7 @@ def main():
         git("apply", str(sources / "p2p.patch"))
         git("apply", str(sources / "diagnostics.patch"))
         git("apply", str(sources / "updates.patch"))
+        git("apply", str(sources / "display-selection.patch"))
         git("-C", "moonlight-common/moonlight-common-c", "apply", str(sources / "receiver.patch"))
         for name in ("PLUpdate.h", "PLUpdate.m", "PLDiagnostics.h", "PLDiagnostics.m"):
             shutil.copyfile(sources / name, checkout / "Limelight" / name)

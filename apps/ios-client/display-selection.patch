@@ -1,0 +1,826 @@
+--- a/Limelight/ViewControllers/MainFrameViewController.m
++++ b/Limelight/ViewControllers/MainFrameViewController.m
+@@ -8,10 +8,6 @@
+ @import ImageIO;
+ 
+ #import "MainFrameViewController.h"
+-#if !TARGET_OS_TV
+-#import "../PLDiagnostics.h"
+-#import "../PLUpdate.h"
+-#endif
+ #import "CryptoManager.h"
+ #import "HttpManager.h"
+ #import "Connection.h"
+@@ -30,6 +26,8 @@
+ #import "TemporaryApp.h"
+ #import "IdManager.h"
+ #import "ConnectionHelper.h"
++#import "PLDisplayClient.h"
++#import "PLDisplayPicker.h"
+ 
+ #if !TARGET_OS_TV
+ #import "SettingsViewController.h"
+@@ -40,6 +38,11 @@
+ #import <VideoToolbox/VideoToolbox.h>
+ 
+ #include <Limelight.h>
++
++#if !TARGET_OS_TV
++@interface MainFrameViewController (PiuLinkDisplay) <PLDisplayPickerDelegate>
++@end
++#endif
+ 
+ @implementation MainFrameViewController {
+     NSOperationQueue* _opQueue;
+@@ -57,6 +60,11 @@
+     NSArray* _sortedAppList;
+     NSCache* _boxArtCache;
+     bool _background;
++    // PiuLink: pending display selection before starting a stream
++    NSString* _pendingDisplaySessionId;
++    TemporaryHost* _pendingDisplayHost;
++    TemporaryApp* _displaySelectionApp;
++    PLDisplayClient* _displayClient;
+ #if TARGET_OS_TV
+     UITapGestureRecognizer* _menuRecognizer;
+ #endif
+@@ -68,7 +76,7 @@
+     // failure callback could be invoked.
+     dispatch_sync(dispatch_get_main_queue(), ^{
+         self->_pairAlert = [UIAlertController alertControllerWithTitle:@"Pairing"
+-                                                               message:[NSString stringWithFormat:@"PIN: %@\n\nWindows: enter this code on the PiuLink Host pairing page. Linux: run piulink-host pin on the host. For Sunshine, use the PIN page.", PIN]
++                                                               message:[NSString stringWithFormat:@"Enter the following PIN on the host machine: %@\n\nIf your host PC is running Sunshine, navigate to the Sunshine web UI to enter the PIN.", PIN]
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+         [self->_pairAlert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleDestructive handler:^(UIAlertAction* action) {
+             self->_pairAlert = nil;
+@@ -97,9 +105,6 @@
+ }
+ 
+ - (void)pairFailed:(NSString *)message {
+-#if !TARGET_OS_TV
+-    PLConnectionFailed(@"pair", 0);
+-#endif
+     dispatch_async(dispatch_get_main_queue(), ^{
+         if (self->_pairAlert != nil) {
+             [self->_pairAlert dismissViewControllerAnimated:YES completion:^{
+@@ -568,7 +573,7 @@
+ 
+ - (void) addHostClicked {
+     Log(LOG_D, @"Clicked add host");
+-    UIAlertController* alertController = [UIAlertController alertControllerWithTitle:@"Add Host" message:@"Paste the Host invitation link, IP address or host name. Confirm the first pairing on the Host." preferredStyle:UIAlertControllerStyleAlert];
++    UIAlertController* alertController = [UIAlertController alertControllerWithTitle:@"Add Host Manually" message:@"If Moonlight doesn't find your local gaming PC automatically,\nenter the IP address of your PC" preferredStyle:UIAlertControllerStyleAlert];
+     [alertController addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+     [alertController addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
+         NSString* hostAddress = [((UITextField*)[[alertController textFields] objectAtIndex:0]).text trim];
+@@ -585,14 +590,16 @@
+                             }];
+                         });
+                     } else {
+-                        // This is a direct host connection. An unrelated internet probe can delay
+-                        // the actual host error, especially on private networks.
++                        unsigned int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443,
++                                                                                ML_PORT_FLAG_TCP_47984 | ML_PORT_FLAG_TCP_47989);
++                        if (portTestResults != ML_TEST_RESULT_INCONCLUSIVE && portTestResults != 0) {
++                            error = [error stringByAppendingString:@"\n\nYour device's network connection is blocking Moonlight. Streaming may not work while connected to this network."];
++                        }
++                        
++                        UIAlertController* hostNotFoundAlert = [UIAlertController alertControllerWithTitle:@"Add Host Manually" message:error preferredStyle:UIAlertControllerStyleAlert];
++                        [Utils addHelpOptionToDialog:hostNotFoundAlert];
++                        [hostNotFoundAlert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+                         dispatch_async(dispatch_get_main_queue(), ^{
+-#if !TARGET_OS_TV
+-                            PLConnectionFailed(@"host", 0);
+-#endif
+-                            UIAlertController* hostNotFoundAlert = [UIAlertController alertControllerWithTitle:@"Couldn’t reach the host" message:error preferredStyle:UIAlertControllerStyleAlert];
+-                            [hostNotFoundAlert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+                             [self hideLoadingFrame:^{
+                                 [[self activeViewController] presentViewController:hostNotFoundAlert animated:YES completion:nil];
+                             }];
+@@ -602,13 +609,7 @@
+             });
+         }];
+     }]];
+-    [alertController addTextFieldWithConfigurationHandler:^(UITextField* field) {
+-        field.placeholder = @"192.168.1.10";
+-        field.autocorrectionType = UITextAutocorrectionTypeNo;
+-        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+-        field.spellCheckingType = UITextSpellCheckingTypeNo;
+-        field.keyboardType = UIKeyboardTypeURL;
+-    }];
++    [alertController addTextFieldWithConfigurationHandler:nil];
+     [[self activeViewController] presentViewController:alertController animated:YES completion:nil];
+ }
+ 
+@@ -867,9 +868,73 @@
+         // If there's a running app, display a menu
+         [self appLongClicked:app view:view];
+     } else {
+-        [self prepareToStreamApp:app];
+-        [self performSegueWithIdentifier:@"createStreamFrame" sender:nil];
+-    }
++        [self prepareDisplayAndStreamApp:app view:view];
++    }
++}
++
++#pragma mark - PiuLink pre-stream display selection
++
++// Attempts Companion display selection, then starts the stream as usual.
++// If the Host does not expose the Companion API, falls back to the original flow.
++- (void)prepareDisplayAndStreamApp:(TemporaryApp *)app view:(UIView *)view {
++#if TARGET_OS_TV
++    [self prepareToStreamApp:app];
++    [self performSegueWithIdentifier:@"createStreamFrame" sender:nil];
++    return;
++#else
++    _displayClient = [[PLDisplayClient alloc] initWithHost:app.host];
++    [_displayClient fetchInventoryWithCompletion:^(PLDisplayInventory *inventory, NSString *error) {
++        if (error || inventory.displays.count == 0) {
++            // Companion API unavailable: preserve upstream behavior.
++            Log(LOG_W, @"PiuLink display inventory unavailable, streaming with automatic display: %@", error ?: @"empty");
++            _pendingDisplaySessionId = nil;
++            _pendingDisplayHost = nil;
++            [self prepareToStreamApp:app];
++            [self performSegueWithIdentifier:@"createStreamFrame" sender:nil];
++            return;
++        }
++
++        [PLDisplayPicker showFromViewController:self
++                                      inventory:inventory
++                                         source:view
++                                       delegate:(id<PLDisplayPickerDelegate>)self];
++        // Store app in an associated object is avoided; use a dedicated ivar below.
++        _displaySelectionApp = app;
++    }];
++#endif
++}
++
++- (void)displayPickerDidSelect:(PLDisplay *)display {
++    TemporaryApp *app = _displaySelectionApp;
++    _displaySelectionApp = nil;
++    if (!app) return;
++
++    NSString *requestId = [NSUUID UUID].UUIDString;
++    [_displayClient selectDisplay:display.deviceId
++                        exclusive:display.isPrimary
++                        requestId:requestId
++                       completion:^(BOOL success, NSString *error) {
++                           if (!success) {
++                               Log(LOG_W, @"PiuLink display selection failed: %@", error);
++                               _pendingDisplaySessionId = nil;
++                               _pendingDisplayHost = nil;
++                           } else {
++                               _pendingDisplaySessionId = requestId;
++                               _pendingDisplayHost = app.host;
++                           }
++                           [self prepareToStreamApp:app];
++                           [self performSegueWithIdentifier:@"createStreamFrame" sender:nil];
++                       }];
++}
++
++- (void)displayPickerDidCancel {
++    TemporaryApp *app = _displaySelectionApp;
++    _displaySelectionApp = nil;
++    if (!app) return;
++    _pendingDisplaySessionId = nil;
++    _pendingDisplayHost = nil;
++    [self prepareToStreamApp:app];
++    [self performSegueWithIdentifier:@"createStreamFrame" sender:nil];
+ }
+ 
+ - (TemporaryApp*) findRunningApp:(TemporaryHost*)host {
+@@ -902,6 +967,12 @@
+     if ([segue.destinationViewController isKindOfClass:[StreamFrameViewController class]]) {
+         StreamFrameViewController* streamFrame = segue.destinationViewController;
+         streamFrame.streamConfig = _streamConfig;
++        // PiuLink: pass the display preparation id for in-stream switching.
++        streamFrame.displaySessionId = _pendingDisplaySessionId;
++        streamFrame.displayHost = _pendingDisplayHost;
++        // Consumed once; a later automatic reconnect must not reuse a stale lease.
++        _pendingDisplaySessionId = nil;
++        _pendingDisplayHost = nil;
+     }
+ }
+ 
+@@ -930,11 +1001,6 @@
+     [self adjustScrollViewForSafeArea:self->hostScrollView];
+ }
+ 
+-#if !TARGET_OS_TV
+-- (void)checkPiuLinkUpdate { PLCheckUpdate(self); }
+-- (void)uploadDiagnosticReport { PLConfirmDiagnosticUpload(self); }
+-#endif
+-
+ - (void)viewDidLoad
+ {
+     [super viewDidLoad];
+@@ -943,10 +1009,6 @@
+     // Set the side bar button action. When it's tapped, it'll show the sidebar.
+     [_settingsButton setTarget:self.revealViewController];
+     [_settingsButton setAction:@selector(revealToggle:)];
+-    UIBarButtonItem *logs = [[UIBarButtonItem alloc] initWithTitle:@"日志" style:UIBarButtonItemStylePlain
+-        target:self action:@selector(uploadDiagnosticReport)];
+-    UIBarButtonItem *updates = [[UIBarButtonItem alloc] initWithTitle:@"更新" style:UIBarButtonItemStylePlain target:self action:@selector(checkPiuLinkUpdate)];
+-    self.navigationItem.leftBarButtonItems = @[_settingsButton, logs, updates];
+     
+     // Set the host name button action. When it's tapped, it'll show the host selection view.
+     [_upButton setTarget:self];
+--- a/Limelight/ViewControllers/StreamFrameViewController.h
++++ b/Limelight/ViewControllers/StreamFrameViewController.h
+@@ -9,6 +9,8 @@
+ #import "Connection.h"
+ #import "StreamConfiguration.h"
+ #import "StreamView.h"
++#import "TemporaryHost.h"
++#import "PLDisplayPicker.h"
+ 
+ #import <UIKit/UIKit.h>
+ 
+@@ -17,9 +19,14 @@
+ 
+ @interface StreamFrameViewController : GCEventViewController <ConnectionCallbacks, ControllerSupportDelegate, UserInteractionDelegate, UIScrollViewDelegate>
+ #else
+-@interface StreamFrameViewController : UIViewController <ConnectionCallbacks, ControllerSupportDelegate, UserInteractionDelegate, UIScrollViewDelegate>
++@interface StreamFrameViewController : UIViewController <ConnectionCallbacks, ControllerSupportDelegate, UserInteractionDelegate, UIScrollViewDelegate, PLDisplayPickerDelegate>
+ #endif
+ @property (nonatomic) StreamConfiguration* streamConfig;
++
++// PiuLink: requestId from the pre-stream display selection. Used as sessionId
++// for in-stream capture switching via the Companion API.
++@property (nonatomic, copy, nullable) NSString *displaySessionId;
++@property (nonatomic, strong, nullable) TemporaryHost *displayHost;
+ 
+ -(void)updatePreferredDisplayMode:(BOOL)streamActive;
+ 
+--- a/Limelight/ViewControllers/StreamFrameViewController.m
++++ b/Limelight/ViewControllers/StreamFrameViewController.m
+@@ -12,6 +12,8 @@
+ #import "StreamManager.h"
+ #import "ControllerSupport.h"
+ #import "DataManager.h"
++#import "PLDisplayClient.h"
++#import "PLDisplayPicker.h"
+ 
+ #include <sys/socket.h>
+ #include <netinet/in.h>
+@@ -33,6 +35,10 @@
+ @implementation StreamFrameViewController {
+     ControllerSupport *_controllerSupport;
+     StreamManager *_streamMan;
++#if !TARGET_OS_TV
++    UIButton *_displayButton;
++    PLDisplayClient *_displayClient;
++#endif
+     TemporarySettings *_settings;
+     NSTimer *_inactivityTimer;
+     NSTimer *_statsUpdateTimer;
+@@ -209,7 +215,71 @@
+     [self.view addSubview:_stageLabel];
+     [self.view addSubview:_spinner];
+     [self.view addSubview:_tipLabel];
+-}
++
++#if !TARGET_OS_TV
++    // PiuLink: in-stream display switch button. Only shown when the stream was
++    // prepared with a Companion session id and the host has a cacheable inventory.
++    if (self.displaySessionId.length > 0 && self.displayHost != nil) {
++        _displayButton = [UIButton buttonWithType:UIButtonTypeSystem];
++        [_displayButton setTitle:@"Screen" forState:UIControlStateNormal];
++        [_displayButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
++        _displayButton.backgroundColor = [UIColor colorWithWhite:0.0f alpha:0.45f];
++        _displayButton.layer.cornerRadius = 8.0f;
++        [_displayButton addTarget:self action:@selector(displayButtonPressed) forControlEvents:UIControlEventTouchUpInside];
++        [_displayButton sizeToFit];
++        CGRect frame = _displayButton.frame;
++        frame.size.width = MAX(frame.size.width + 24, 80);
++        frame.size.height = MAX(frame.size.height + 12, 36);
++        frame.origin.x = 16;
++        frame.origin.y = [UIApplication sharedApplication].statusBarFrame.size.height + 12;
++        _displayButton.frame = frame;
++        [self.view addSubview:_displayButton];
++    }
++#endif
++}
++
++#pragma mark - PiuLink in-stream display switching
++
++#if !TARGET_OS_TV
++- (void)displayButtonPressed {
++    if (!_displayClient) {
++        _displayClient = [[PLDisplayClient alloc] initWithHost:self.displayHost];
++    }
++    [_displayClient fetchInventoryWithCompletion:^(PLDisplayInventory *inventory, NSString *error) {
++        if (error || inventory.displays.count == 0) {
++            [self showDisplayMessage:error ?: @"No displays available"];
++            return;
++        }
++        [PLDisplayPicker showFromViewController:self
++                                      inventory:inventory
++                                         source:_displayButton
++                                       delegate:(id<PLDisplayPickerDelegate>)self];
++    }];
++}
++
++- (void)displayPickerDidSelect:(PLDisplay *)display {
++    if (display.isSelected) return;
++    [_displayClient switchCaptureTo:display.deviceId
++                          sessionId:self.displaySessionId
++                         completion:^(BOOL success, NSString *error) {
++                             [self showDisplayMessage:success
++                                 ? [NSString stringWithFormat:@"Now streaming: %@", display.name]
++                                 : error];
++                         }];
++}
++
++- (void)displayPickerDidCancel {
++    // No action.
++}
++
++- (void)showDisplayMessage:(NSString *)message {
++    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Display"
++                                                                   message:message
++                                                            preferredStyle:UIAlertControllerStyleAlert];
++    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
++    [self presentViewController:alert animated:YES completion:nil];
++}
++#endif
+ 
+ - (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
+     return _streamView;
+--- a/Moonlight.xcodeproj/project.pbxproj
++++ b/Moonlight.xcodeproj/project.pbxproj
+@@ -7,6 +7,8 @@
+ 	objects = {
+ 
+ /* Begin PBXBuildFile section */
++		A1B2C3D40000000000000011 /* PLDisplayClient.m in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D40000000000000001 /* PLDisplayClient.m */; };
++		A1B2C3D40000000000000012 /* PLDisplayPicker.m in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D40000000000000003 /* PLDisplayPicker.m */; };
+ 		5049554C494E4B0000000001 /* Mobile.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 5049554C494E4B0000000002 /* Mobile.xcframework */; };
+ 		693B3A9B218638CD00982F7B /* Settings.bundle in Resources */ = {isa = PBXBuildFile; fileRef = 693B3A9A218638CD00982F7B /* Settings.bundle */; };
+ 		98181BE92791277400E43572 /* libSDL2.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 98181BE82791275D00E43572 /* libSDL2.a */; };
+@@ -173,6 +175,10 @@
+ /* End PBXContainerItemProxy section */
+ 
+ /* Begin PBXFileReference section */
++		A1B2C3D40000000000000001 /* PLDisplayClient.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = PLDisplayClient.m; sourceTree = "<group>"; };
++		A1B2C3D40000000000000002 /* PLDisplayClient.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PLDisplayClient.h; sourceTree = "<group>"; };
++		A1B2C3D40000000000000003 /* PLDisplayPicker.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = PLDisplayPicker.m; sourceTree = "<group>"; };
++		A1B2C3D40000000000000004 /* PLDisplayPicker.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PLDisplayPicker.h; sourceTree = "<group>"; };
+ 		5049554C494E4B0000000002 /* Mobile.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = Mobile.xcframework; sourceTree = SOURCE_ROOT; };
+ 		566E9D2B2770B23A00EF7BFE /* Moonlight v1.7.xcdatamodel */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcdatamodel; path = "Moonlight v1.7.xcdatamodel"; sourceTree = "<group>"; };
+ 		693B3A9A218638CD00982F7B /* Settings.bundle */ = {isa = PBXFileReference; lastKnownFileType = "wrapper.plug-in"; path = Settings.bundle; sourceTree = "<group>"; };
+@@ -460,6 +466,7 @@
+ 				FB89461519F646E200339C8A /* Stream */,
+ 				FB89461E19F646E200339C8A /* Utility */,
+ 				FB89462319F646E200339C8A /* ViewControllers */,
++		A1B2C3D40000000000000020 /* PiuLinkDisplay */,
+ 				FBD3495F1A004453002D2A60 /* Database */,
+ 				FB290CFA19B2C406004C83CF /* Supporting Files */,
+ 				FB290D0219B2C406004C83CF /* AppDelegate.h */,
+@@ -574,6 +581,17 @@
+ 				FBD1C8E11A8AD71400C6703C /* Logger.m */,
+ 			);
+ 			path = Utility;
++			sourceTree = "<group>";
++		};
++		A1B2C3D40000000000000020 /* PiuLinkDisplay */ = {
++			isa = PBXGroup;
++			children = (
++				A1B2C3D40000000000000002 /* PLDisplayClient.h */,
++				A1B2C3D40000000000000001 /* PLDisplayClient.m */,
++				A1B2C3D40000000000000004 /* PLDisplayPicker.h */,
++				A1B2C3D40000000000000003 /* PLDisplayPicker.m */,
++			);
++			path = PiuLinkDisplay;
+ 			sourceTree = "<group>";
+ 		};
+ 		FB89462319F646E200339C8A /* ViewControllers */ = {
+@@ -874,6 +892,8 @@
+ 				FB1A67BF213245E000507771 /* DiscoveryWorker.m in Sources */,
+ 				FB1A67C1213245E000507771 /* MDNSManager.m in Sources */,
+ 				FB1A67B1213245D500507771 /* HttpManager.m in Sources */,
++				A1B2C3D40000000000000011 /* PLDisplayClient.m in Sources */,
++				A1B2C3D40000000000000012 /* PLDisplayPicker.m in Sources */,
+ 				FB1A67B3213245D500507771 /* HttpRequest.m in Sources */,
+ 				FB1A67B5213245D500507771 /* HttpResponse.m in Sources */,
+ 				FB1A67B7213245D500507771 /* ServerInfoResponse.m in Sources */,
+--- /dev/null
++++ b/Limelight/PiuLinkDisplay/PLDisplayClient.h
+@@ -0,0 +1,56 @@
++//
++//  PLDisplayClient.h
++//  PiuLink
++//
++//  Companion API (https://<host>:48011/v1/displays*) client.
++//  Ported from piulink-android/.../DisplayInventoryClient.java.
++//
++
++#import <Foundation/Foundation.h>
++
++@class TemporaryHost;
++
++NS_ASSUME_NONNULL_BEGIN
++
++@interface PLDisplay : NSObject
++@property (nonatomic, assign) NSInteger captureIndex;
++@property (nonatomic, copy) NSString *deviceId;
++@property (nonatomic, copy) NSString *name;
++@property (nonatomic, assign) BOOL isPrimary;
++@property (nonatomic, assign) BOOL isVirtual;
++@property (nonatomic, assign) NSInteger width;
++@property (nonatomic, assign) NSInteger height;
++@property (nonatomic, assign) BOOL isSelected;
++@end
++
++@interface PLDisplayInventory : NSObject
++@property (nonatomic, strong) NSArray<PLDisplay *> *displays;
++@property (nonatomic, assign) BOOL supportsSessionDisplays;
++@property (nonatomic, assign) BOOL supportsWindowGathering;
++@end
++
++@interface PLDisplayClient : NSObject
++
++- (instancetype)initWithHost:(TemporaryHost *)host NS_DESIGNATED_INITIALIZER;
++- (instancetype)init NS_UNAVAILABLE;
++
++/// GET /v1/displays. completion is called on the main queue.
++- (void)fetchInventoryWithCompletion:(void (^)(PLDisplayInventory * _Nullable inventory,
++                                               NSString * _Nullable error))completion;
++
++/// POST /v1/displays/session {"sessionId":..., "action":"capture", "key":deviceId}
++/// Switches the captured display without interrupting the stream.
++- (void)switchCaptureTo:(NSString *)deviceId
++              sessionId:(NSString *)sessionId
++             completion:(void (^)(BOOL success, NSString * _Nullable error))completion;
++
++/// POST /v1/displays/select for a pre-stream display choice.
++/// On success call completion with the requestId to pass to the stream.
++- (void)selectDisplay:(NSString *)deviceId
++             exclusive:(BOOL)exclusive
++             requestId:(NSString *)requestId
++            completion:(void (^)(BOOL success, NSString * _Nullable error))completion;
++
++@end
++
++NS_ASSUME_NONNULL_END
+--- /dev/null
++++ b/Limelight/PiuLinkDisplay/PLDisplayClient.m
+@@ -0,0 +1,262 @@
++//
++//  PLDisplayClient.m
++//  PiuLink
++//
++
++#import "PLDisplayClient.h"
++#import "TemporaryHost.h"
++#import "Utils.h"
++#import "Logger.h"
++
++#include <Security/Security.h>
++
++static const unsigned short PLCompanionPort = 48011;
++static const NSTimeInterval PLConnectTimeout = 4.0;
++static const NSTimeInterval PLReadTimeout = 12.0;
++static const NSUInteger PLMaxResponseBytes = 64 * 1024;
++
++@implementation PLDisplay
++@end
++
++@implementation PLDisplayInventory
++@end
++
++@interface PLDisplayClient () <NSURLSessionDelegate>
++@property (nonatomic, strong) TemporaryHost *host;
++@property (nonatomic, strong) NSURLSession *session;
++@end
++
++@implementation PLDisplayClient
++
++- (instancetype)initWithHost:(TemporaryHost *)host {
++    self = [super init];
++    if (self) {
++        _host = host;
++        NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
++        config.timeoutIntervalForRequest = PLReadTimeout;
++        config.timeoutIntervalForResource = PLReadTimeout + 4;
++        config.URLCache = nil;
++        _session = [NSURLSession sessionWithConfiguration:config delegate:self delegateQueue:nil];
++    }
++    return self;
++}
++
++- (void)dealloc {
++    [_session invalidateAndCancel];
++}
++
++#pragma mark - URL building
++
++- (NSURL *)urlForPath:(NSString *)path {
++    NSString *address = self.host.activeAddress;
++    if (address.length == 0) address = self.host.localAddress;
++    if (address.length == 0) address = self.host.ipv6Address;
++    if (address.length == 0) return nil;
++    NSString *clean = [address stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
++    if ([clean containsString:@"/"] || [clean containsString:@"?"] || [clean containsString:@"#"]) {
++        return nil;
++    }
++    // IPv6 literals must be bracketed in a URL authority.
++    NSString *authority = [clean containsString:@":"] ? [NSString stringWithFormat:@"[%@]", clean] : clean;
++    NSString *urlString = [NSString stringWithFormat:@"https://%@:%u%@", authority, PLCompanionPort, path];
++    return [NSURL URLWithString:urlString];
++}
++
++#pragma mark - TLS pinning (mirrors HttpManager's pinned-cert policy)
++
++- (void)URLSession:(NSURLSession *)session
++didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
++ completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential * _Nullable))completionHandler {
++    if (![challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust]) {
++        completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
++        return;
++    }
++
++    NSData *pinned = self.host.serverCert;
++    SecTrustRef serverTrust = challenge.protectionSpace.serverTrust;
++    if (pinned == nil || serverTrust == nil ||
++        SecTrustGetCertificateCount(serverTrust) != 1) {
++        Log(LOG_E, @"PiuLink companion: pinned certificate missing or chain count mismatch");
++        completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
++        return;
++    }
++
++    SecCertificateRef actual = SecTrustGetCertificateAtIndex(serverTrust, 0);
++    NSData *actualData = actual ? (__bridge_transfer NSData *)SecCertificateCopyData(actual) : nil;
++    if (![actualData isEqualToData:pinned]) {
++        Log(LOG_E, @"PiuLink companion: server certificate mismatch");
++        completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
++        return;
++    }
++
++    completionHandler(NSURLSessionAuthChallengeUseCredential,
++                      [NSURLCredential credentialForTrust:serverTrust]);
++}
++
++#pragma mark - Request helpers
++
++- (void)runRequest:(NSURLRequest *)request
++        completion:(void (^)(NSData * _Nullable data, NSInteger status, NSString * _Nullable error))completion {
++    NSURLSessionDataTask *task = [self.session dataTaskWithRequest:request
++        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
++            dispatch_async(dispatch_get_main_queue(), ^{
++                if (error) {
++                    completion(nil, 0, error.localizedDescription ?: @"Network error");
++                    return;
++                }
++                NSHTTPURLResponse *http = [response isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)response : nil;
++                NSInteger status = http ? http.statusCode : 0;
++                if (status != 200) {
++                    NSString *detail = nil;
++                    if (data.length > 0 && data.length <= PLMaxResponseBytes) {
++                        id object = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
++                        if ([object isKindOfClass:NSDictionary.class]) {
++                            detail = object[@"error"];
++                        }
++                    }
++                    completion(nil, status, detail ?: [NSString stringWithFormat:@"HTTP %ld", (long)status]);
++                    return;
++                }
++                if (data.length > PLMaxResponseBytes) {
++                    completion(nil, status, @"Display response is too large");
++                    return;
++                }
++                completion(data, status, nil);
++            });
++        }];
++    [task resume];
++}
++
++- (NSURLRequest *)jsonPost:(NSURL *)url body:(NSDictionary *)body timeout:(NSTimeInterval)timeout {
++    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:timeout];
++    request.HTTPMethod = @"POST";
++    [request setValue:@"application/json; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
++    [request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
++    NSError *error = nil;
++    NSData *payload = [NSJSONSerialization dataWithJSONObject:body options:0 error:&error];
++    if (payload) request.HTTPBody = payload;
++    return request;
++}
++
++#pragma mark - Public API
++
++- (void)fetchInventoryWithCompletion:(void (^)(PLDisplayInventory * _Nullable, NSString * _Nullable))completion {
++    NSURL *url = [self urlForPath:@"/v1/displays"];
++    if (!url) {
++        completion(nil, @"Host address is missing");
++        return;
++    }
++    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:PLConnectTimeout];
++    [request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
++    [self runRequest:request completion:^(NSData *data, NSInteger status, NSString *error) {
++        if (error) {
++            if (status == 403) completion(nil, @"Host rejected this device identity. Re-pair on the Host.");
++            else if (status == 503) completion(nil, @"Host streaming service is unavailable.");
++            else completion(nil, error);
++            return;
++        }
++        NSError *jsonError = nil;
++        NSDictionary *root = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonError];
++        if (![root isKindOfClass:NSDictionary.class]) {
++            completion(nil, @"Invalid display inventory response");
++            return;
++        }
++        NSArray *values = root[@"displays"];
++        if (![values isKindOfClass:NSArray.class]) {
++            completion(nil, @"Display inventory has no displays array");
++            return;
++        }
++
++        NSMutableArray *displays = [NSMutableArray array];
++        for (id value in values) {
++            if (![value isKindOfClass:NSDictionary.class]) continue;
++            NSDictionary *entry = value;
++            NSInteger index = [entry[@"captureIndex"] integerValue];
++            if (index < 0 || index > 3) continue; // 4 F-key slots, consistent with upstream
++            NSString *deviceId = [entry[@"deviceId"] isKindOfClass:NSString.class] ? entry[@"deviceId"] : @"";
++            deviceId = [deviceId stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
++            if (deviceId.length == 0) continue;
++
++            PLDisplay *display = [[PLDisplay alloc] init];
++            display.captureIndex = index;
++            display.deviceId = deviceId;
++            NSString *name = [entry[@"name"] isKindOfClass:NSString.class] ? entry[@"name"] : @"";
++            name = [name stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
++            if (name.length == 0) name = [entry[@"windowsName"] isKindOfClass:NSString.class] ? entry[@"windowsName"] : @"";
++            display.name = name.length > 0 ? name : [NSString stringWithFormat:@"Display %ld", (long)(index + 1)];
++            display.isPrimary = [entry[@"isPrimary"] boolValue];
++            display.isVirtual = [entry[@"isVirtual"] boolValue];
++            display.width = [entry[@"width"] integerValue];
++            display.height = [entry[@"height"] integerValue];
++            display.isSelected = [entry[@"isSelected"] boolValue];
++            [displays addObject:display];
++        }
++
++        PLDisplayInventory *inventory = [[PLDisplayInventory alloc] init];
++        inventory.displays = displays;
++        inventory.supportsSessionDisplays = [root[@"supportsSessionDisplays"] boolValue];
++        inventory.supportsWindowGathering = [root[@"supportsWindowGathering"] boolValue];
++        completion(inventory, nil);
++    }];
++}
++
++- (void)switchCaptureTo:(NSString *)deviceId
++              sessionId:(NSString *)sessionId
++             completion:(void (^)(BOOL, NSString * _Nullable))completion {
++    NSURL *url = [self urlForPath:@"/v1/displays/session"];
++    if (!url || deviceId.length == 0) {
++        completion(NO, @"Invalid switch request");
++        return;
++    }
++    NSDictionary *body = @{
++        @"sessionId": sessionId ?: @"",
++        @"action": @"capture",
++        @"key": deviceId
++    };
++    [self runRequest:[self jsonPost:url body:body timeout:PLReadTimeout]
++          completion:^(NSData *data, NSInteger status, NSString *error) {
++              if (error) {
++                  if (status == 404) completion(NO, @"Host does not support in-stream display switching");
++                  else if (status == 409) completion(NO, @"A stream is active. End it before switching displays.");
++                  else completion(NO, error);
++                  return;
++              }
++              completion(YES, nil);
++          }];
++}
++
++- (void)selectDisplay:(NSString *)deviceId
++             exclusive:(BOOL)exclusive
++             requestId:(NSString *)requestId
++            completion:(void (^)(BOOL, NSString * _Nullable))completion {
++    NSURL *url = [self urlForPath:@"/v1/displays/select"];
++    if (!url || deviceId.length == 0) {
++        completion(NO, @"Invalid selection request");
++        return;
++    }
++    NSMutableDictionary *body = [NSMutableDictionary dictionaryWithDictionary:@{
++        @"deviceId": deviceId,
++        @"exclusive": @(exclusive),
++        @"requestId": requestId ?: @""
++    }];
++    [self runRequest:[self jsonPost:url body:body timeout:25.0]
++          completion:^(NSData *data, NSInteger status, NSString *error) {
++              if (error) {
++                  if (status == 409) completion(NO, @"Host is still recovering a display. Try again shortly.");
++                  else if (status == 403) completion(NO, @"Host rejected this device identity. Re-pair on the Host.");
++                  else if (status == 503) completion(NO, @"Host streaming service is unavailable.");
++                  else completion(NO, error);
++                  return;
++              }
++              // Host must confirm readiness, matching Android's validateSelectionResponse().
++              NSDictionary *result = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
++              if (![result isKindOfClass:NSDictionary.class] ||
++                  ![result[@"status"] isEqualToString:@"ready"]) {
++                  completion(NO, @"Host did not confirm display readiness");
++                  return;
++              }
++              completion(YES, nil);
++          }];
++}
++
++@end
+--- /dev/null
++++ b/Limelight/PiuLinkDisplay/PLDisplayPicker.h
+@@ -0,0 +1,25 @@
++//
++//  PLDisplayPicker.h
++//  PiuLink
++//
++//  Code-built display pickers. No storyboard changes required.
++//
++
++#import <Foundation/Foundation.h>
++#import "PLDisplayClient.h"
++
++@class TemporaryHost;
++@protocol PLDisplayPickerDelegate <NSObject>
++- (void)displayPickerDidSelect:(PLDisplay *)display;
++- (void)displayPickerDidCancel;
++@end
++
++@interface PLDisplayPicker : NSObject
++
++/// Presents a list of host displays from the given inventory.
+++ (void)showFromViewController:(UIViewController *)controller
++                     inventory:(PLDisplayInventory *)inventory
++                        source:(id)source
++                      delegate:(id<PLDisplayPickerDelegate>)delegate;
++
++@end
+--- /dev/null
++++ b/Limelight/PiuLinkDisplay/PLDisplayPicker.m
+@@ -0,0 +1,66 @@
++//
++//  PLDisplayPicker.m
++//  PiuLink
++//
++
++#import "PLDisplayPicker.h"
++#import <UIKit/UIKit.h>
++
++@interface PLDisplayPicker ()
++@property (nonatomic, weak) id<PLDisplayPickerDelegate> delegate;
++@end
++
++@implementation PLDisplayPicker
++
+++ (void)showFromViewController:(UIViewController *)controller
++                     inventory:(PLDisplayInventory *)inventory
++                        source:(id)source
++                      delegate:(id<PLDisplayPickerDelegate>)delegate {
++    PLDisplayPicker *picker = [[PLDisplayPicker alloc] init];
++    picker.delegate = delegate;
++    [picker presentFrom:controller inventory:inventory source:source];
++    // The picker is retained by the alert's action handlers until dismissal.
++}
++
++- (void)presentFrom:(UIViewController *)controller
++          inventory:(PLDisplayInventory *)inventory
++             source:(id)source {
++    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Select Display"
++                                                                   message:@"Choose the screen to stream"
++                                                            preferredStyle:UIAlertControllerStyleActionSheet];
++
++    for (PLDisplay *display in inventory.displays) {
++        NSString *title = display.name;
++        if (display.isVirtual) title = [title stringByAppendingString:@" (virtual)"];
++        if (display.isPrimary) title = [title stringByAppendingString:@" · primary"];
++        if (display.width > 0 && display.height > 0) {
++            title = [title stringByAppendingFormat:@" · %ld×%ld", (long)display.width, (long)display.height];
++        }
++        PLDisplay *captured = display;
++        UIAlertAction *action = [UIAlertAction actionWithTitle:title
++                                                         style:UIAlertActionStyleDefault
++                                                       handler:^(UIAlertAction * _Nonnull action) {
++                                                           [self.delegate displayPickerDidSelect:captured];
++                                                       }];
++        [alert addAction:action];
++    }
++
++    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel"
++                                              style:UIAlertActionStyleCancel
++                                            handler:^(UIAlertAction * _Nonnull action) {
++                                                [self.delegate displayPickerDidCancel];
++                                            }]];
++
++    alert.popoverPresentationController.sourceView = controller.view;
++    if ([source isKindOfClass:UIView.class]) {
++        UIView *view = source;
++        alert.popoverPresentationController.sourceView = view;
++        alert.popoverPresentationController.sourceRect = view.bounds;
++    } else {
++        alert.popoverPresentationController.sourceRect = CGRectMake(controller.view.bounds.size.width / 2,
++                                                                   controller.view.bounds.size.height / 2, 1, 1);
++    }
++    [controller presentViewController:alert animated:YES completion:nil];
++}
++
++@end
