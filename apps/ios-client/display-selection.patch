@@ -271,7 +271,7 @@
 +NS_ASSUME_NONNULL_END
 --- /dev/null
 +++ b/Limelight/ViewControllers/PLDisplayClient.m
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,255 @@
 +//
 +//  PLDisplayClient.m
 +//  PiuLink
@@ -281,6 +281,7 @@
 +#import "TemporaryHost.h"
 +#import "Utils.h"
 +#import "Logger.h"
++#import "CryptoManager.h"
 +
 +#include <Security/Security.h>
 +
@@ -330,28 +331,76 @@
 +    return [NSURL URLWithString:[NSString stringWithFormat:@"https://%@:%u%@", authority, PLCompanionPort, path]];
 +}
 +
++// PiuLink Host's Companion API (48011) requires mutual TLS: it validates the
++// client certificate against the paired device identity. These helpers mirror
++// HttpManager.getClientCertificate/getCertificate exactly, using the same
++// PKCS#12 identity created during Moonlight pairing.
++- (SecIdentityRef)clientIdentity {
++    CFDataRef p12Data = (__bridge CFDataRef)[CryptoManager readP12FromFile];
++    if (p12Data == NULL) return NULL;
++    CFStringRef password = CFSTR("limelight");
++    const void *keys[] = { kSecImportExportPassphrase };
++    const void *values[] = { password };
++    CFDictionaryRef options = CFDictionaryCreate(NULL, keys, values, 1, NULL, NULL);
++    CFArrayRef items = NULL;
++    OSStatus status = SecPKCS12Import(p12Data, options, &items);
++    SecIdentityRef identity = NULL;
++    if (status == errSecSuccess && CFArrayGetCount(items) > 0) {
++        CFDictionaryRef dict = CFArrayGetValueAtIndex(items, 0);
++        identity = (SecIdentityRef)CFRetain(CFDictionaryGetValue(dict, kSecImportItemIdentity));
++        CFRelease(items);
++    } else {
++        Log(LOG_E, @"PiuLink companion: could not import paired client certificate");
++    }
++    CFRelease(options);
++    return identity;
++}
++
 +- (void)URLSession:(NSURLSession *)session
 +didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
 + completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential * _Nullable))completionHandler {
-+    if (![challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust]) {
-+        completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
++    NSString *method = challenge.protectionSpace.authenticationMethod;
++
++    // 1) Validate the server against the pinned certificate saved at pairing time.
++    if ([method isEqualToString:NSURLAuthenticationMethodServerTrust]) {
++        NSData *pinned = self.host.serverCert;
++        SecTrustRef serverTrust = challenge.protectionSpace.serverTrust;
++        if (pinned == nil || serverTrust == nil || SecTrustGetCertificateCount(serverTrust) != 1) {
++            Log(LOG_E, @"PiuLink companion: pinned certificate missing or chain count mismatch");
++            completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
++            return;
++        }
++        SecCertificateRef actual = SecTrustGetCertificateAtIndex(serverTrust, 0);
++        NSData *actualData = actual ? (__bridge NSData *)SecCertificateCopyData(actual) : nil;
++        if (![actualData isEqualToData:pinned]) {
++            Log(LOG_E, @"PiuLink companion: server certificate mismatch");
++            completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
++            return;
++        }
++        completionHandler(NSURLSessionAuthChallengeUseCredential, [NSURLCredential credentialForTrust:serverTrust]);
 +        return;
 +    }
-+    NSData *pinned = self.host.serverCert;
-+    SecTrustRef serverTrust = challenge.protectionSpace.serverTrust;
-+    if (pinned == nil || serverTrust == nil || SecTrustGetCertificateCount(serverTrust) != 1) {
-+        Log(LOG_E, @"PiuLink companion: pinned certificate missing or chain count mismatch");
-+        completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
++
++    // 2) Present the paired client certificate. Without this the Host rejects
++    //    every /v1/displays request with HTTP 403 (paired_tls_required).
++    if ([method isEqualToString:NSURLAuthenticationMethodClientCertificate]) {
++        SecIdentityRef identity = [self clientIdentity];
++        if (identity == NULL) {
++            completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
++            return;
++        }
++        SecCertificateRef certificate = NULL;
++        SecIdentityCopyCertificate(identity, &certificate);
++        NSArray *chain = certificate ? @[(__bridge_transfer id)certificate] : @[];
++        NSURLCredential *credential = [NSURLCredential credentialWithIdentity:identity
++                                                                  certificates:chain
++                                                                   persistence:NSURLCredentialPersistenceForSession];
++        CFRelease(identity);
++        completionHandler(NSURLSessionAuthChallengeUseCredential, credential);
 +        return;
 +    }
-+    SecCertificateRef actual = SecTrustGetCertificateAtIndex(serverTrust, 0);
-+    NSData *actualData = actual ? (__bridge NSData *)SecCertificateCopyData(actual) : nil;
-+    if (![actualData isEqualToData:pinned]) {
-+        Log(LOG_E, @"PiuLink companion: server certificate mismatch");
-+        completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
-+        return;
-+    }
-+    completionHandler(NSURLSessionAuthChallengeUseCredential, [NSURLCredential credentialForTrust:serverTrust]);
++
++    completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
 +}
 +
 +- (void)runRequest:(NSURLRequest *)request
