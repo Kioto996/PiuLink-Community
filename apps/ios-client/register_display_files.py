@@ -2,6 +2,7 @@
 
 Called from prepare.py after display-selection.patch is applied. Uses substring
 anchors instead of a diff so CRLF/LF differences cannot break registration.
+New files live in Limelight/ViewControllers/ (already an Xcode group).
 """
 import sys
 from pathlib import Path
@@ -28,9 +29,7 @@ def main() -> None:
         "client_m": "A1B2C3D40000000000000011",
         "picker_m": "A1B2C3D40000000000000012",
     }
-    group = "A1B2C3D40000000000000020"
 
-    # Skip if already registered (idempotent).
     if build["client_m"] in text:
         print("PiuLink display files already registered")
         return
@@ -50,28 +49,13 @@ def main() -> None:
     )
     text = insert_once(
         text,
-        "\t\tFB89462319F646E200339C8A /* ViewControllers */,\n",
-        f"\t\t{group} /* PiuLinkDisplay */,\n",
-    )
-    group_def = (
-        f"\t\t{group} /* PiuLinkDisplay */ = {{\n"
+        "\t\tFB89462319F646E200339C8A /* ViewControllers */ = {\n"
         "\t\t\tisa = PBXGroup;\n"
-        "\t\t\tchildren = (\n"
+        "\t\t\tchildren = (\n",
         f"\t\t\t\t{ids['client_h']} /* PLDisplayClient.h */,\n"
         f"\t\t\t\t{ids['client_m']} /* PLDisplayClient.m */,\n"
-        f"\t\t\t\t{ids['picker_m']} /* PLDisplayPicker.m */,\n"
-        "\t\t\t);\n"
-        "\t\t\tpath = PiuLinkDisplay;\n"
-        '\t\t\tsourceTree = "<group>";\n'
-        "\t\t};\n"
+        f"\t\t\t\t{ids['picker_m']} /* PLDisplayPicker.m */,\n",
     )
-    text = insert_once(
-        text,
-        "\t\tFB89462319F646E200339C8A /* ViewControllers */ = {\n",
-        group_def,
-    )
-    # PLUpdate.m appears in PBXBuildFile and in the iOS target's Sources phase.
-    # Anchor on the indented Sources-phase occurrence only.
     text = insert_once(
         text,
         "\t\t\t\t504C55504454000000000001 /* PLUpdate.m in Sources */,\n",
