@@ -4,7 +4,7 @@
  #import "TemporaryApp.h"
  #import "IdManager.h"
  #import "ConnectionHelper.h"
-+#import "PiuLinkDisplay/PLDisplayClient.h"
++#import "PLDisplayClient.h"
  
  #if !TARGET_OS_TV
  #import "SettingsViewController.h"
@@ -115,7 +115,7 @@
  #import "StreamConfiguration.h"
  #import "StreamView.h"
 +#import "TemporaryHost.h"
-+#import "PiuLinkDisplay/PLDisplayClient.h"
++#import "PLDisplayClient.h"
  
  #import <UIKit/UIKit.h>
  
@@ -140,7 +140,7 @@
  #import "StreamManager.h"
  #import "ControllerSupport.h"
  #import "DataManager.h"
-+#import "PiuLinkDisplay/PLDisplayClient.h"
++#import "PLDisplayClient.h"
  
  #include <sys/socket.h>
  #include <netinet/in.h>
@@ -212,7 +212,7 @@
  - (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
      return _streamView;
 --- /dev/null
-+++ b/Limelight/PiuLinkDisplay/PLDisplayClient.h
++++ b/Limelight/ViewControllers/PLDisplayClient.h
 @@ -0,0 +1,55 @@
 +//
 +//  PLDisplayClient.h
@@ -270,14 +270,14 @@
 +
 +NS_ASSUME_NONNULL_END
 --- /dev/null
-+++ b/Limelight/PiuLinkDisplay/PLDisplayClient.m
++++ b/Limelight/ViewControllers/PLDisplayClient.m
 @@ -0,0 +1,206 @@
 +//
 +//  PLDisplayClient.m
 +//  PiuLink
 +//
 +
-+#import "PiuLinkDisplay/PLDisplayClient.h"
++#import "PLDisplayClient.h"
 +#import "TemporaryHost.h"
 +#import "Utils.h"
 +#import "Logger.h"
@@ -479,14 +479,14 @@
 +
 +@end
 --- /dev/null
-+++ b/Limelight/PiuLinkDisplay/PLDisplayPicker.m
++++ b/Limelight/ViewControllers/PLDisplayPicker.m
 @@ -0,0 +1,54 @@
 +//
 +//  PLDisplayPicker.m
 +//  PiuLink
 +//
 +
-+#import "PiuLinkDisplay/PLDisplayClient.h"
++#import "PLDisplayClient.h"
 +#import <UIKit/UIKit.h>
 +
 +@interface PLDisplayPicker ()
