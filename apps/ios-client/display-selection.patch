@@ -1,17 +1,6 @@
 --- a/Limelight/ViewControllers/MainFrameViewController.m
 +++ b/Limelight/ViewControllers/MainFrameViewController.m
-@@ -8,10 +8,6 @@
- @import ImageIO;
- 
- #import "MainFrameViewController.h"
--#if !TARGET_OS_TV
--#import "../PLDiagnostics.h"
--#import "../PLUpdate.h"
--#endif
- #import "CryptoManager.h"
- #import "HttpManager.h"
- #import "Connection.h"
-@@ -30,6 +26,8 @@
+@@ -26,6 +26,8 @@
  #import "TemporaryApp.h"
  #import "IdManager.h"
  #import "ConnectionHelper.h"
@@ -20,7 +9,7 @@
  
  #if !TARGET_OS_TV
  #import "SettingsViewController.h"
-@@ -40,6 +38,11 @@
+@@ -36,6 +38,11 @@
  #import <VideoToolbox/VideoToolbox.h>
  
  #include <Limelight.h>
@@ -32,7 +21,7 @@
  
  @implementation MainFrameViewController {
      NSOperationQueue* _opQueue;
-@@ -57,6 +60,11 @@
+@@ -53,6 +60,11 @@
      NSArray* _sortedAppList;
      NSCache* _boxArtCache;
      bool _background;
@@ -44,74 +33,7 @@
  #if TARGET_OS_TV
      UITapGestureRecognizer* _menuRecognizer;
  #endif
-@@ -68,7 +76,7 @@
-     // failure callback could be invoked.
-     dispatch_sync(dispatch_get_main_queue(), ^{
-         self->_pairAlert = [UIAlertController alertControllerWithTitle:@"Pairing"
--                                                               message:[NSString stringWithFormat:@"PIN: %@\n\nWindows: enter this code on the PiuLink Host pairing page. Linux: run piulink-host pin on the host. For Sunshine, use the PIN page.", PIN]
-+                                                               message:[NSString stringWithFormat:@"Enter the following PIN on the host machine: %@\n\nIf your host PC is running Sunshine, navigate to the Sunshine web UI to enter the PIN.", PIN]
-                                                         preferredStyle:UIAlertControllerStyleAlert];
-         [self->_pairAlert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleDestructive handler:^(UIAlertAction* action) {
-             self->_pairAlert = nil;
-@@ -97,9 +105,6 @@
- }
- 
- - (void)pairFailed:(NSString *)message {
--#if !TARGET_OS_TV
--    PLConnectionFailed(@"pair", 0);
--#endif
-     dispatch_async(dispatch_get_main_queue(), ^{
-         if (self->_pairAlert != nil) {
-             [self->_pairAlert dismissViewControllerAnimated:YES completion:^{
-@@ -568,7 +573,7 @@
- 
- - (void) addHostClicked {
-     Log(LOG_D, @"Clicked add host");
--    UIAlertController* alertController = [UIAlertController alertControllerWithTitle:@"Add Host" message:@"Paste the Host invitation link, IP address or host name. Confirm the first pairing on the Host." preferredStyle:UIAlertControllerStyleAlert];
-+    UIAlertController* alertController = [UIAlertController alertControllerWithTitle:@"Add Host Manually" message:@"If Moonlight doesn't find your local gaming PC automatically,\nenter the IP address of your PC" preferredStyle:UIAlertControllerStyleAlert];
-     [alertController addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-     [alertController addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
-         NSString* hostAddress = [((UITextField*)[[alertController textFields] objectAtIndex:0]).text trim];
-@@ -585,14 +590,16 @@
-                             }];
-                         });
-                     } else {
--                        // This is a direct host connection. An unrelated internet probe can delay
--                        // the actual host error, especially on private networks.
-+                        unsigned int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443,
-+                                                                                ML_PORT_FLAG_TCP_47984 | ML_PORT_FLAG_TCP_47989);
-+                        if (portTestResults != ML_TEST_RESULT_INCONCLUSIVE && portTestResults != 0) {
-+                            error = [error stringByAppendingString:@"\n\nYour device's network connection is blocking Moonlight. Streaming may not work while connected to this network."];
-+                        }
-+                        
-+                        UIAlertController* hostNotFoundAlert = [UIAlertController alertControllerWithTitle:@"Add Host Manually" message:error preferredStyle:UIAlertControllerStyleAlert];
-+                        [Utils addHelpOptionToDialog:hostNotFoundAlert];
-+                        [hostNotFoundAlert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-                         dispatch_async(dispatch_get_main_queue(), ^{
--#if !TARGET_OS_TV
--                            PLConnectionFailed(@"host", 0);
--#endif
--                            UIAlertController* hostNotFoundAlert = [UIAlertController alertControllerWithTitle:@"Couldn’t reach the host" message:error preferredStyle:UIAlertControllerStyleAlert];
--                            [hostNotFoundAlert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-                             [self hideLoadingFrame:^{
-                                 [[self activeViewController] presentViewController:hostNotFoundAlert animated:YES completion:nil];
-                             }];
-@@ -602,13 +609,7 @@
-             });
-         }];
-     }]];
--    [alertController addTextFieldWithConfigurationHandler:^(UITextField* field) {
--        field.placeholder = @"192.168.1.10";
--        field.autocorrectionType = UITextAutocorrectionTypeNo;
--        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
--        field.spellCheckingType = UITextSpellCheckingTypeNo;
--        field.keyboardType = UIKeyboardTypeURL;
--    }];
-+    [alertController addTextFieldWithConfigurationHandler:nil];
-     [[self activeViewController] presentViewController:alertController animated:YES completion:nil];
- }
- 
-@@ -867,9 +868,73 @@
+@@ -856,9 +868,73 @@
          // If there's a running app, display a menu
          [self appLongClicked:app view:view];
      } else {
@@ -188,7 +110,7 @@
  }
  
  - (TemporaryApp*) findRunningApp:(TemporaryHost*)host {
-@@ -902,6 +967,12 @@
+@@ -891,6 +967,12 @@
      if ([segue.destinationViewController isKindOfClass:[StreamFrameViewController class]]) {
          StreamFrameViewController* streamFrame = segue.destinationViewController;
          streamFrame.streamConfig = _streamConfig;
@@ -201,29 +123,6 @@
      }
  }
  
-@@ -930,11 +1001,6 @@
-     [self adjustScrollViewForSafeArea:self->hostScrollView];
- }
- 
--#if !TARGET_OS_TV
--- (void)checkPiuLinkUpdate { PLCheckUpdate(self); }
--- (void)uploadDiagnosticReport { PLConfirmDiagnosticUpload(self); }
--#endif
--
- - (void)viewDidLoad
- {
-     [super viewDidLoad];
-@@ -943,10 +1009,6 @@
-     // Set the side bar button action. When it's tapped, it'll show the sidebar.
-     [_settingsButton setTarget:self.revealViewController];
-     [_settingsButton setAction:@selector(revealToggle:)];
--    UIBarButtonItem *logs = [[UIBarButtonItem alloc] initWithTitle:@"日志" style:UIBarButtonItemStylePlain
--        target:self action:@selector(uploadDiagnosticReport)];
--    UIBarButtonItem *updates = [[UIBarButtonItem alloc] initWithTitle:@"更新" style:UIBarButtonItemStylePlain target:self action:@selector(checkPiuLinkUpdate)];
--    self.navigationItem.leftBarButtonItems = @[_settingsButton, logs, updates];
-     
-     // Set the host name button action. When it's tapped, it'll show the host selection view.
-     [_upButton setTarget:self];
 --- a/Limelight/ViewControllers/StreamFrameViewController.h
 +++ b/Limelight/ViewControllers/StreamFrameViewController.h
 @@ -9,6 +9,8 @@
@@ -346,63 +245,6 @@
  
  - (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
      return _streamView;
---- a/Moonlight.xcodeproj/project.pbxproj
-+++ b/Moonlight.xcodeproj/project.pbxproj
-@@ -7,6 +7,8 @@
- 	objects = {
- 
- /* Begin PBXBuildFile section */
-+		A1B2C3D40000000000000011 /* PLDisplayClient.m in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D40000000000000001 /* PLDisplayClient.m */; };
-+		A1B2C3D40000000000000012 /* PLDisplayPicker.m in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D40000000000000003 /* PLDisplayPicker.m */; };
- 		5049554C494E4B0000000001 /* Mobile.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 5049554C494E4B0000000002 /* Mobile.xcframework */; };
- 		693B3A9B218638CD00982F7B /* Settings.bundle in Resources */ = {isa = PBXBuildFile; fileRef = 693B3A9A218638CD00982F7B /* Settings.bundle */; };
- 		98181BE92791277400E43572 /* libSDL2.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 98181BE82791275D00E43572 /* libSDL2.a */; };
-@@ -173,6 +175,10 @@
- /* End PBXContainerItemProxy section */
- 
- /* Begin PBXFileReference section */
-+		A1B2C3D40000000000000001 /* PLDisplayClient.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = PLDisplayClient.m; sourceTree = "<group>"; };
-+		A1B2C3D40000000000000002 /* PLDisplayClient.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PLDisplayClient.h; sourceTree = "<group>"; };
-+		A1B2C3D40000000000000003 /* PLDisplayPicker.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = PLDisplayPicker.m; sourceTree = "<group>"; };
-+		A1B2C3D40000000000000004 /* PLDisplayPicker.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PLDisplayPicker.h; sourceTree = "<group>"; };
- 		5049554C494E4B0000000002 /* Mobile.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; path = Mobile.xcframework; sourceTree = SOURCE_ROOT; };
- 		566E9D2B2770B23A00EF7BFE /* Moonlight v1.7.xcdatamodel */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcdatamodel; path = "Moonlight v1.7.xcdatamodel"; sourceTree = "<group>"; };
- 		693B3A9A218638CD00982F7B /* Settings.bundle */ = {isa = PBXFileReference; lastKnownFileType = "wrapper.plug-in"; path = Settings.bundle; sourceTree = "<group>"; };
-@@ -460,6 +466,7 @@
- 				FB89461519F646E200339C8A /* Stream */,
- 				FB89461E19F646E200339C8A /* Utility */,
- 				FB89462319F646E200339C8A /* ViewControllers */,
-+		A1B2C3D40000000000000020 /* PiuLinkDisplay */,
- 				FBD3495F1A004453002D2A60 /* Database */,
- 				FB290CFA19B2C406004C83CF /* Supporting Files */,
- 				FB290D0219B2C406004C83CF /* AppDelegate.h */,
-@@ -574,6 +581,17 @@
- 				FBD1C8E11A8AD71400C6703C /* Logger.m */,
- 			);
- 			path = Utility;
-+			sourceTree = "<group>";
-+		};
-+		A1B2C3D40000000000000020 /* PiuLinkDisplay */ = {
-+			isa = PBXGroup;
-+			children = (
-+				A1B2C3D40000000000000002 /* PLDisplayClient.h */,
-+				A1B2C3D40000000000000001 /* PLDisplayClient.m */,
-+				A1B2C3D40000000000000004 /* PLDisplayPicker.h */,
-+				A1B2C3D40000000000000003 /* PLDisplayPicker.m */,
-+			);
-+			path = PiuLinkDisplay;
- 			sourceTree = "<group>";
- 		};
- 		FB89462319F646E200339C8A /* ViewControllers */ = {
-@@ -903,6 +921,8 @@
- 				FB290D0419B2C406004C83CF /* AppDelegate.m in Sources */,
- 				504C44494147000000000001 /* PLDiagnostics.m in Sources */,
- 				504C55504454000000000001 /* PLUpdate.m in Sources */,
-+				A1B2C3D40000000000000011 /* PLDisplayClient.m in Sources */,
-+				A1B2C3D40000000000000012 /* PLDisplayPicker.m in Sources */,
- 				FB9AFD401A7E127D00872C98 /* AppListResponse.m in Sources */,
- 				FB89463419F646E200339C8A /* Utils.m in Sources */,
- 				FBDE86E619F82297001C18A8 /* UIAppView.m in Sources */,
 --- /dev/null
 +++ b/Limelight/PiuLinkDisplay/PLDisplayClient.h
 @@ -0,0 +1,56 @@
