@@ -2,7 +2,7 @@ name: Build iOS preview
 on:
   workflow_dispatch:
   push:
-    branches: [main, codex/in-app-incremental-updates, codex/ios-download, codex/p2p-apple-clients]
+    branches: [main, codex/in-app-incremental-updates, codex/ios-download, codex/p2p-apple-clients, ios-display-selection]
     paths:
       - 'apps/ios-client/**'
       - 'packages/direct-tunnel/**'
